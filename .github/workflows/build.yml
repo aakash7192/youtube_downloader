@@ -17,6 +17,21 @@ jobs:
       - run: flutter analyze
       - run: flutter test
 
+  # Diagnostic only: checks against real YouTube which clients and download
+  # methods work. Never blocks the APK build.
+  probe:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart run tool/probe.dart 2aB3UKrzcsg dQw4w9WgXcQ
+
   android:
     needs: test
     runs-on: ubuntu-latest
