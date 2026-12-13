@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -11,6 +12,7 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 import '../models/download_item.dart';
 import '../utils/format.dart';
 import 'storage_service.dart';
+import 'system_downloads.dart';
 import 'youtube_service.dart';
 
 /// Runs downloads, tracks their progress and keeps the library of finished
@@ -19,12 +21,18 @@ class DownloadManager extends ChangeNotifier {
   DownloadManager(this.youtube, this.storage);
 
   static const _prefsKey = 'library_v1';
+  static const _jobsKey = 'system_jobs_v1';
 
   final YoutubeService youtube;
   final StorageService storage;
 
   final List<DownloadTask> tasks = [];
   final List<DownloadItem> library = [];
+
+  /// Android downloads handed to the system DownloadManager, by task id.
+  final Map<String, _SystemJob> _jobs = {};
+  Timer? _poller;
+  bool _polling = false;
 
   Future<void> load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -37,7 +45,28 @@ class DownloadManager extends ChangeNotifier {
     }
     // Drop entries whose file was deleted outside the app.
     library.removeWhere((item) => !File(item.filePath).existsSync());
+
+    // Downloads that were running when the app was closed: the system kept
+    // downloading them, so pick them up again.
+    final rawJobs = prefs.getString(_jobsKey);
+    if (rawJobs != null) {
+      for (final m
+          in (jsonDecode(rawJobs) as List).cast<Map<String, dynamic>>()) {
+        final job = _SystemJob.fromJson(m);
+        _jobs[job.taskId] = job;
+        tasks.add(job.newTask());
+      }
+      _ensurePolling();
+    }
     notifyListeners();
+  }
+
+  Future<void> _saveJobs() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _jobsKey,
+      jsonEncode(_jobs.values.map((j) => j.toJson()).toList()),
+    );
   }
 
   Future<void> _save() async {
@@ -48,7 +77,204 @@ class DownloadManager extends ChangeNotifier {
     );
   }
 
-  Future<void> start(Video video, DownloadOption option) async {
+  Future<void> start(Video video, DownloadOption option) => Platform.isAndroid
+      ? _startSystem(video, option)
+      : _startInApp(video, option);
+
+  // ---------------------------------------------------------------- Android
+
+  /// Hands the download to Android's DownloadManager: it shows a system
+  /// notification, keeps going in the background and saves to Download/.
+  Future<void> _startSystem(Video video, DownloadOption option) async {
+    final id = '${video.id.value}_${DateTime.now().microsecondsSinceEpoch}';
+    final baseName = sanitizeFileName(video.title);
+    final job = _SystemJob(
+      taskId: id,
+      videoId: video.id.value,
+      title: video.title,
+      author: video.author,
+      thumbnailUrl: video.thumbnails.mediumResUrl,
+      label: option.title,
+      isAudio: option.isAudio,
+      merged: option.kind == OptionKind.merged,
+      extension: option.extension,
+      expectedBytes: option.sizeBytes,
+      outPath: await storage.uniquePath(
+        option.isAudio ? baseName : '$baseName (${option.title})',
+        option.extension,
+      ),
+      systemIds: [],
+    );
+    final task = job.newTask();
+    tasks.insert(0, task);
+    notifyListeners();
+    try {
+      final headers = youtube.downloadHeaders;
+      if (job.merged) {
+        job.systemIds.add(
+          await SystemDownloads.enqueue(
+            url: option.video!.url,
+            title: '${video.title} (video)',
+            description: 'YT Downloader · ${option.title}',
+            fileName: '$id.video',
+            mimeType: 'application/octet-stream',
+            public: false,
+            headers: headers,
+          ),
+        );
+        job.systemIds.add(
+          await SystemDownloads.enqueue(
+            url: option.audio!.url,
+            title: '${video.title} (audio)',
+            description: 'YT Downloader · ${option.title}',
+            fileName: '$id.audio',
+            mimeType: 'application/octet-stream',
+            public: false,
+            headers: headers,
+          ),
+        );
+      } else {
+        job.systemIds.add(
+          await SystemDownloads.enqueue(
+            url: (option.muxed ?? option.audio!).url,
+            title: video.title,
+            description: 'YT Downloader · ${option.title}',
+            fileName: p.basename(job.outPath),
+            mimeType: _mimeType(option),
+            public: true,
+            headers: headers,
+          ),
+        );
+      }
+      _jobs[id] = job;
+      await _saveJobs();
+      _ensurePolling();
+    } catch (e) {
+      if (job.systemIds.isNotEmpty) await SystemDownloads.remove(job.systemIds);
+      task
+        ..status = TaskStatus.failed
+        ..error = e.toString();
+      notifyListeners();
+    }
+  }
+
+  static String _mimeType(DownloadOption o) => switch (o.extension) {
+    'mp4' => 'video/mp4',
+    'm4a' => 'audio/mp4',
+    'webm' => o.isAudio ? 'audio/webm' : 'video/webm',
+    'mkv' => 'video/x-matroska',
+    _ => 'application/octet-stream',
+  };
+
+  void _ensurePolling() {
+    _poller ??= Timer.periodic(const Duration(seconds: 1), (_) => _poll());
+  }
+
+  Future<void> _poll() async {
+    if (_polling) return;
+    if (_jobs.isEmpty) {
+      _poller?.cancel();
+      _poller = null;
+      return;
+    }
+    _polling = true;
+    try {
+      final states = await SystemDownloads.query(
+        _jobs.values.expand((j) => j.systemIds).toList(),
+      );
+      for (final job in _jobs.values.toList()) {
+        if (job.finishing) continue;
+        final task = _taskFor(job);
+        final parts = [for (final id in job.systemIds) states[id]];
+        if (parts.any((s) => s == null)) continue;
+        final downloaded = parts.fold<int>(0, (a, s) => a + s!.downloaded);
+        final total = parts.every((s) => s!.total > 0)
+            ? parts.fold<int>(0, (a, s) => a + s!.total)
+            : job.expectedBytes;
+        task
+          ..receivedBytes = downloaded
+          ..totalBytes = total
+          ..progress = total > 0 ? (downloaded / total).clamp(0, 1) : 0;
+
+        final failed = parts.where((s) => s!.isFinishedWithError);
+        if (failed.isNotEmpty) {
+          await SystemDownloads.remove(job.systemIds);
+          final f = failed.first!;
+          if (f.status == 'missing' || task.cancelRequested) {
+            task.status = TaskStatus.cancelled;
+          } else {
+            task
+              ..status = TaskStatus.failed
+              ..error = f.reason >= 400 && f.reason < 600
+                  ? 'Download failed (HTTP ${f.reason})'
+                  : 'Download failed (reason ${f.reason})';
+          }
+          _jobs.remove(job.taskId);
+          await _saveJobs();
+        } else if (parts.every((s) => s!.isSuccessful)) {
+          job.finishing = true;
+          unawaited(_finishSystemJob(job, task, parts.cast()));
+        }
+      }
+    } catch (_) {
+      // Try again on the next tick.
+    } finally {
+      _polling = false;
+      notifyListeners();
+    }
+  }
+
+  DownloadTask _taskFor(_SystemJob job) {
+    for (final t in tasks) {
+      if (t.id == job.taskId) return t;
+    }
+    final t = job.newTask();
+    tasks.insert(0, t);
+    return t;
+  }
+
+  Future<void> _finishSystemJob(
+    _SystemJob job,
+    DownloadTask task,
+    List<SystemDownloadState> parts,
+  ) async {
+    try {
+      var path = parts.first.path ?? job.outPath;
+      if (job.merged) {
+        task.status = TaskStatus.merging;
+        notifyListeners();
+        await _merge(
+          parts[0].path!,
+          parts[1].path!,
+          job.outPath,
+          job.extension,
+        );
+        path = job.outPath;
+        await SystemDownloads.remove(job.systemIds); // deletes the parts
+        await SystemDownloads.scanFile(path);
+      }
+      library.insert(0, job.toItem(path, await File(path).length()));
+      await _save();
+      task
+        ..status = TaskStatus.done
+        ..progress = 1;
+    } catch (e) {
+      if (job.merged) await SystemDownloads.remove(job.systemIds);
+      task
+        ..status = TaskStatus.failed
+        ..error = e.toString();
+    } finally {
+      _jobs.remove(job.taskId);
+      await _saveJobs();
+      notifyListeners();
+    }
+  }
+
+  // -------------------------------------------------------------------- iOS
+
+  /// Downloads inside the app (used on iOS, where there is no system
+  /// download manager).
+  Future<void> _startInApp(Video video, DownloadOption option) async {
     final id = '${video.id.value}_${DateTime.now().microsecondsSinceEpoch}';
     final task = DownloadTask(
       id: id,
@@ -195,6 +421,11 @@ class DownloadManager extends ChangeNotifier {
 
   void cancel(DownloadTask task) {
     task.cancelRequested = true;
+    final job = _jobs[task.id];
+    if (job != null && !job.finishing) {
+      // The next poll sees the parts as missing and marks the task cancelled.
+      SystemDownloads.remove(job.systemIds);
+    }
     notifyListeners();
   }
 
@@ -215,4 +446,91 @@ class DownloadManager extends ChangeNotifier {
     await _save();
     notifyListeners();
   }
+}
+
+/// A download handed to Android's DownloadManager. Persisted so it can be
+/// finished (added to the library, or merged) after the app restarts.
+class _SystemJob {
+  _SystemJob({
+    required this.taskId,
+    required this.videoId,
+    required this.title,
+    required this.author,
+    required this.thumbnailUrl,
+    required this.label,
+    required this.isAudio,
+    required this.merged,
+    required this.extension,
+    required this.expectedBytes,
+    required this.outPath,
+    required this.systemIds,
+  });
+
+  final String taskId;
+  final String videoId;
+  final String title;
+  final String author;
+  final String thumbnailUrl;
+  final String label;
+  final bool isAudio;
+  final bool merged;
+  final String extension;
+  final int expectedBytes;
+
+  /// Final file in Download/ (for merged jobs, written by ffmpeg).
+  final String outPath;
+
+  /// System download ids: one, or video + audio for merged jobs.
+  final List<int> systemIds;
+  bool finishing = false;
+
+  DownloadTask newTask() => DownloadTask(
+    id: taskId,
+    title: title,
+    label: label,
+    thumbnailUrl: thumbnailUrl,
+  )..totalBytes = expectedBytes;
+
+  DownloadItem toItem(String path, int size) => DownloadItem(
+    id: taskId,
+    videoId: videoId,
+    title: title,
+    author: author,
+    thumbnailUrl: thumbnailUrl,
+    filePath: path,
+    isAudio: isAudio,
+    label: label,
+    sizeBytes: size,
+    createdAt: DateTime.now(),
+  );
+
+  Map<String, dynamic> toJson() => {
+    'taskId': taskId,
+    'videoId': videoId,
+    'title': title,
+    'author': author,
+    'thumbnailUrl': thumbnailUrl,
+    'label': label,
+    'isAudio': isAudio,
+    'merged': merged,
+    'extension': extension,
+    'expectedBytes': expectedBytes,
+    'outPath': outPath,
+    'systemIds': systemIds,
+  };
+
+  factory _SystemJob.fromJson(Map<String, dynamic> j) => _SystemJob(
+    taskId: j['taskId'] as String,
+    videoId: j['videoId'] as String,
+    title: j['title'] as String,
+    author: j['author'] as String,
+    thumbnailUrl: j['thumbnailUrl'] as String,
+    label: j['label'] as String,
+    isAudio: j['isAudio'] as bool,
+    merged: j['merged'] as bool,
+    extension: j['extension'] as String,
+    expectedBytes: j['expectedBytes'] as int,
+    outPath: j['outPath'] as String,
+    systemIds: (j['systemIds'] as List).cast<int>(),
+  );
 }

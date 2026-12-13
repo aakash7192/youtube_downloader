@@ -44,6 +44,14 @@ class VideoDetails {
   final List<DownloadOption> options;
 }
 
+/// A user-readable reason a video could not be loaded.
+class FetchException implements Exception {
+  FetchException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
 class YoutubeService {
   final YoutubeExplode _yt = YoutubeExplode();
 
@@ -59,10 +67,60 @@ class YoutubeService {
     return match?.group(1);
   }
 
+  /// Client sets tried in order when YouTube refuses one (e.g. HTTP 403).
+  static const _clientFallbacks = <List<YoutubeApiClient>?>[
+    null, // library default
+    [YoutubeApiClient.androidVr],
+    [YoutubeApiClient.android],
+  ];
+
   Future<VideoDetails> fetch(String videoId) async {
-    final video = await _yt.videos.get(videoId);
-    final manifest = await _yt.videos.streams.getManifest(videoId);
-    return VideoDetails(video, _buildOptions(manifest));
+    final Video video;
+    try {
+      video = await _yt.videos.get(videoId);
+    } catch (e) {
+      throw FetchException(_explain(e));
+    }
+    Object? lastError;
+    for (final clients in _clientFallbacks) {
+      try {
+        final manifest = await _yt.videos.streams.getManifest(
+          videoId,
+          ytClients: clients,
+        );
+        final options = _buildOptions(manifest);
+        if (options.isNotEmpty) return VideoDetails(video, options);
+        lastError = 'No downloadable streams.';
+      } on VideoUnavailableException catch (e) {
+        lastError = e;
+        // Unavailable is about the video itself; other clients won't help.
+        break;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw FetchException(_explain(lastError));
+  }
+
+  static String _explain(Object? e) {
+    final text = e.toString();
+    if (e is VideoUnavailableException) {
+      return 'YouTube says this video is unavailable. It may be private, '
+          'deleted, members-only, age-restricted or blocked in your country.';
+    }
+    if (e is VideoUnplayableException) {
+      return 'YouTube will not play this video outside its app '
+          '(often age-restricted or members-only).\n$text';
+    }
+    if (text.contains('403')) {
+      return 'YouTube refused the request (HTTP 403). This can happen for '
+          'region-locked or age-restricted videos, or if YouTube is limiting '
+          'your connection. Try again later, or on another network.';
+    }
+    if (e is SocketException) {
+      return 'No internet connection.';
+    }
+    return text;
   }
 
   List<DownloadOption> _buildOptions(StreamManifest manifest) {
@@ -86,15 +144,13 @@ class YoutubeService {
     );
 
     final muxed = manifest.muxed.toList()
-      ..sort((a, b) => b.videoResolution.compareTo(a.videoResolution));
-    final maxMuxedHeight = muxed.isEmpty
-        ? 0
-        : muxed.first.videoResolution.height;
+      ..sort((a, b) => _quality(b).compareTo(_quality(a)));
+    final maxMuxedHeight = muxed.isEmpty ? 0 : _quality(muxed.first);
 
     // Merged (HD) options: best stream per resolution above the muxed ones.
     final byHeight = <int, VideoOnlyStreamInfo>{};
     for (final v in manifest.videoOnly) {
-      final h = v.videoResolution.height;
+      final h = _quality(v);
       if (h <= maxMuxedHeight) continue;
       final current = byHeight[h];
       if (current == null || _videoScore(v) > _videoScore(current)) {
@@ -131,7 +187,7 @@ class YoutubeService {
       options.add(
         DownloadOption(
           kind: OptionKind.muxed,
-          title: '${m.videoResolution.height}p',
+          title: '${_quality(m)}p',
           subtitle: '${m.container.name.toUpperCase()} · single file',
           extension: m.container.name,
           sizeBytes: m.size.totalBytes,
@@ -155,6 +211,13 @@ class YoutubeService {
       );
     }
     return options;
+  }
+
+  /// The "p" number: the shorter side, so a vertical 1080×1920 Short is
+  /// 1080p (not 1920p), like YouTube labels it.
+  static int _quality(VideoStreamInfo v) {
+    final r = v.videoResolution;
+    return r.width > 0 && r.width < r.height ? r.width : r.height;
   }
 
   /// Ranks streams of the same height: h264 plays everywhere (incl. iOS
@@ -200,6 +263,9 @@ class YoutubeService {
       await sink.close();
     }
   }
+
+  /// Extra request headers for Android's system DownloadManager.
+  Map<String, String> get downloadHeaders => const {};
 
   void dispose() => _yt.close();
 }

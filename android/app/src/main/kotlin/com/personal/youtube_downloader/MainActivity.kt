@@ -11,6 +11,8 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "yt_downloader/downloads")
+            .setMethodCallHandler(SystemDownloads(applicationContext))
         initialText = sharedText(intent)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "yt_downloader/share").apply {
             setMethodCallHandler { call, result ->

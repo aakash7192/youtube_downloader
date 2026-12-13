@@ -11,14 +11,31 @@ const clients = {
   'androidSdkless': [YoutubeApiClient.androidSdkless],
   'androidVr': [YoutubeApiClient.androidVr],
   'android': [YoutubeApiClient.android],
-  'tv': [YoutubeApiClient.tv],
-  'mweb': [YoutubeApiClient.mweb],
-  'safari': [YoutubeApiClient.safari],
 };
 
 Future<void> main(List<String> args) async {
   final yt = YoutubeExplode();
-  for (final input in args) {
+  final inputs = <String>[];
+  for (final a in args) {
+    if (a.startsWith('shorts:')) {
+      // shorts:<channelId> probes that channel's 3 newest Shorts.
+      try {
+        final list = await yt.channels.getUploadsFromPage(
+          a.substring(7),
+          videoType: VideoType.shorts,
+        );
+        inputs.addAll(list.take(3).map((v) => v.id.value));
+        print(
+          'Shorts from ${a.substring(7)}: ${list.take(3).map((v) => v.id.value).join(', ')}',
+        );
+      } catch (e) {
+        print('Could not list Shorts for $a: $e');
+      }
+    } else {
+      inputs.add(a);
+    }
+  }
+  for (final input in inputs) {
     print('\n######## $input');
     try {
       final v = await yt.videos.get(input);
@@ -50,7 +67,8 @@ Future<void> main(List<String> args) async {
           results.add(
             '${t.key}(${t.value!.qualityLabel})='
             '${await _tryDownload(yt, t.value!)}'
-            ' plainGET=${await _plainGet(t.value!)}',
+            ' plainGET=${await _plainGet(t.value!, false)}'
+            ' plainGET+range=${await _plainGet(t.value!, true)}',
           );
         }
         print('$label manifest OK  $summary  ${results.join('  ')}');
@@ -85,11 +103,19 @@ Future<String> _tryDownload(YoutubeExplode yt, StreamInfo s) async {
 
 /// What Android's system DownloadManager does: one plain GET of the whole
 /// URL. Reads up to 2 MB and reports HTTP status and throughput.
-Future<String> _plainGet(StreamInfo s) async {
+Future<String> _plainGet(StreamInfo s, bool rangeParam) async {
   final client = HttpClient();
   final sw = Stopwatch()..start();
   try {
-    final req = await client.getUrl(s.url);
+    final url = rangeParam
+        ? s.url.replace(
+            queryParameters: {
+              ...s.url.queryParameters,
+              'range': '0-${s.size.totalBytes - 1}',
+            },
+          )
+        : s.url;
+    final req = await client.getUrl(url);
     req.headers.set(
       HttpHeaders.userAgentHeader,
       'AndroidDownloadManager/14 (Linux; U; Android 14; Pixel 8)',

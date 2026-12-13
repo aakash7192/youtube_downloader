@@ -77,7 +77,7 @@ class _DownloadScreenState extends State<DownloadScreen> {
       setState(() => _details = details);
     } catch (e) {
       if (!mounted) return;
-      setState(() => _error = 'Could not load this video.\n$e');
+      setState(() => _error = 'Could not load this video.\n\n$e');
     } finally {
       if (mounted) setState(() => _loading = false);
     }

@@ -5,10 +5,12 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 
+import 'system_downloads.dart';
+
 /// Decides where finished files are saved.
 ///
-/// * Android: the public `Download/YT Downloader` folder, so the files show up
-///   in the Files app and other apps. Falls back to the app's external folder.
+/// * Android: the phone's public Download folder, so the files show up in the
+///   Files app, Gallery and other apps. Falls back to the app's own folder.
 /// * iOS: the app's Documents folder, which is visible in the Files app under
 ///   "On My iPhone › YT Downloader".
 class StorageService {
@@ -34,7 +36,7 @@ class StorageService {
       final status = await Permission.storage.request();
       if (!status.isGranted) return _androidFallback();
     }
-    final publicDir = Directory('/storage/emulated/0/Download/$folderName');
+    final publicDir = Directory(await SystemDownloads.downloadsDir());
     try {
       await publicDir.create(recursive: true);
       final probe = File(p.join(publicDir.path, '.probe'));

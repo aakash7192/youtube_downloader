@@ -33,7 +33,7 @@ class LibraryScreen extends StatelessWidget {
                       padding: const EdgeInsets.all(32),
                       child: Text(
                         'Finished downloads appear here.\n\n'
-                        '${Platform.isIOS ? 'Files are also in the Files app › On My iPhone › YT Downloader.' : 'Files are saved to Download/${StorageService.folderName}.'}',
+                        '${Platform.isIOS ? 'Files are also in the Files app › On My iPhone › YT Downloader.' : 'Files are saved to your phone\'s Download folder.'}',
                         textAlign: TextAlign.center,
                       ),
                     ),
