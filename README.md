@@ -21,10 +21,11 @@ Where files go:
 
 ## Getting the app on your phone
 
-Every push builds the app with GitHub Actions (`.github/workflows/build.yml`). Open the repository's **Actions** tab, pick the latest run and download the artifacts:
+Every push builds the Android app with GitHub Actions (`.github/workflows/build.yml`). Open the repository's **Actions** tab, pick the latest run and download the artifacts:
 
 - **android-apk**: install `app-arm64-v8a-release.apk` (allow "install unknown apps" when asked).
-- **ios-unsigned-ipa**: sideload `YTDownloader-unsigned.ipa` with [Sideloadly](https://sideloadly.io) or AltStore using your Apple ID. A free Apple ID has to re-sign the app every 7 days. A paid developer account lasts a year.
+
+CI builds Android only. To run the app on iOS, build it on a Mac with Xcode (see below).
 
 ### Building locally
 
