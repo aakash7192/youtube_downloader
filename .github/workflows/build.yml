@@ -22,7 +22,7 @@ jobs:
   probe:
     runs-on: ubuntu-latest
     continue-on-error: true
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -30,7 +30,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: dart run tool/probe.dart 2aB3UKrzcsg shorts:UCBR8-60-B28hp2BmDPdntcQ shorts:UCX6OQ3DkcsbYNE6H8uQQuVA dQw4w9WgXcQ
+      - run: dart run tool/probe.dart 2aB3UKrzcsg pFWvGjPg9Us UB_C4pfsoUw dQw4w9WgXcQ
 
   android:
     needs: test

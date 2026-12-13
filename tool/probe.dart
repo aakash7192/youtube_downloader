@@ -6,6 +6,12 @@ import 'dart:io';
 
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
+const noWatchPage = {
+  'androidVr/noWP': [YoutubeApiClient.androidVr],
+  'android/noWP': [YoutubeApiClient.android],
+  'androidSdkless/noWP': [YoutubeApiClient.androidSdkless],
+};
+
 const clients = {
   'default': null,
   'androidSdkless': [YoutubeApiClient.androidSdkless],
@@ -43,11 +49,17 @@ Future<void> main(List<String> args) async {
     } catch (e) {
       print('metadata FAILED: $e');
     }
-    for (final entry in clients.entries) {
-      final label = entry.key.padRight(15);
+    await _watchPageInfo(input);
+    for (final entry in [...clients.entries, ...noWatchPage.entries]) {
+      final label = entry.key.padRight(20);
+      final requireWatchPage = !entry.key.endsWith('/noWP');
       try {
         final m = await yt.videos.streams
-            .getManifest(input, ytClients: entry.value)
+            .getManifest(
+              input,
+              ytClients: entry.value,
+              requireWatchPage: requireWatchPage,
+            )
             .timeout(const Duration(seconds: 40));
         final summary =
             'muxed=${m.muxed.length} video=${m.videoOnly.length} '
@@ -135,6 +147,55 @@ Future<String> _plainGet(StreamInfo s, bool rangeParam) async {
   } catch (e) {
     final msg = e.toString().split('\n').first;
     return 'FAIL[${msg.length > 60 ? msg.substring(0, 60) : msg}]';
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// Shows what the watch page and oEmbed return for a video.
+Future<void> _watchPageInfo(String id) async {
+  final client = HttpClient();
+  try {
+    final req = await client.getUrl(
+      Uri.parse(
+        'https://www.youtube.com/watch?v=$id&bpctr=9999999999&has_verified=1&hl=en',
+      ),
+    );
+    req.followRedirects = false;
+    req.headers.set(
+      HttpHeaders.userAgentHeader,
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/96.0.4664.18 Safari/537.36',
+    );
+    req.headers.set(
+      HttpHeaders.cookieHeader,
+      'PREF=hl=en&tz=UTC; SOCS=CAI; GPS=1',
+    );
+    final res = await req.close();
+    final body = await res.transform(const SystemEncoding().decoder).join();
+    final status = RegExp(
+      r'"playabilityStatus":\{"status":"([A-Z_]+)"(?:,"reason":"([^"]*)")?',
+    ).firstMatch(body);
+    print(
+      'watch page: HTTP ${res.statusCode} location=${res.headers.value('location')} '
+      'len=${body.length} og:url=${body.contains('og:url')} #player=${body.contains('id="player"')} '
+      'playability=${status?.group(1)} reason=${status?.group(2)}',
+    );
+  } catch (e) {
+    print('watch page: FAILED $e');
+  }
+  try {
+    final req = await client.getUrl(
+      Uri.parse(
+        'https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v=$id',
+      ),
+    );
+    final res = await req.close();
+    final body = await res.transform(const SystemEncoding().decoder).join();
+    print(
+      'oembed: HTTP ${res.statusCode} ${body.length > 160 ? body.substring(0, 160) : body}',
+    );
+  } catch (e) {
+    print('oembed: FAILED $e');
   } finally {
     client.close(force: true);
   }

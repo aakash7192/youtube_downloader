@@ -264,6 +264,17 @@ class YoutubeService {
     }
   }
 
+  /// URL for Android's system DownloadManager. YouTube throttles a plain
+  /// request for the whole file (audio streams stall completely); asking for
+  /// the full byte range in the URL gets full speed.
+  static Uri systemDownloadUrl(StreamInfo s) {
+    final size = s.size.totalBytes;
+    if (size <= 0) return s.url;
+    return s.url.replace(
+      queryParameters: {...s.url.queryParameters, 'range': '0-${size - 1}'},
+    );
+  }
+
   /// Extra request headers for Android's system DownloadManager.
   Map<String, String> get downloadHeaders => const {};
 

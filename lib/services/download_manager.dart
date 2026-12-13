@@ -113,7 +113,7 @@ class DownloadManager extends ChangeNotifier {
       if (job.merged) {
         job.systemIds.add(
           await SystemDownloads.enqueue(
-            url: option.video!.url,
+            url: YoutubeService.systemDownloadUrl(option.video!),
             title: '${video.title} (video)',
             description: 'YT Downloader · ${option.title}',
             fileName: '$id.video',
@@ -124,7 +124,7 @@ class DownloadManager extends ChangeNotifier {
         );
         job.systemIds.add(
           await SystemDownloads.enqueue(
-            url: option.audio!.url,
+            url: YoutubeService.systemDownloadUrl(option.audio!),
             title: '${video.title} (audio)',
             description: 'YT Downloader · ${option.title}',
             fileName: '$id.audio',
@@ -136,7 +136,9 @@ class DownloadManager extends ChangeNotifier {
       } else {
         job.systemIds.add(
           await SystemDownloads.enqueue(
-            url: (option.muxed ?? option.audio!).url,
+            url: YoutubeService.systemDownloadUrl(
+              option.muxed ?? option.audio!,
+            ),
             title: video.title,
             description: 'YT Downloader · ${option.title}',
             fileName: p.basename(job.outPath),
