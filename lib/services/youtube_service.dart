@@ -1,4 +1,7 @@
+import 'dart:convert';
 import 'dart:io';
+
+import 'package:http/http.dart' as http;
 
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
@@ -38,9 +41,27 @@ class DownloadOption {
   bool get isAudio => kind == OptionKind.audio;
 }
 
+/// What the app needs to show and name a video.
+class VideoMeta {
+  VideoMeta({
+    required this.id,
+    required this.title,
+    required this.author,
+    this.duration,
+  });
+
+  final String id;
+  final String title;
+  final String author;
+  final Duration? duration;
+
+  String get thumbnailUrl => 'https://i.ytimg.com/vi/$id/hqdefault.jpg';
+  String get thumbnailSmallUrl => 'https://i.ytimg.com/vi/$id/mqdefault.jpg';
+}
+
 class VideoDetails {
   VideoDetails(this.video, this.options);
-  final Video video;
+  final VideoMeta video;
   final List<DownloadOption> options;
 }
 
@@ -67,34 +88,31 @@ class YoutubeService {
     return match?.group(1);
   }
 
-  /// Client sets tried in order when YouTube refuses one (e.g. HTTP 403).
-  static const _clientFallbacks = <List<YoutubeApiClient>?>[
-    null, // library default
-    [YoutubeApiClient.androidVr],
-    [YoutubeApiClient.android],
-  ];
+  /// Ways to get the stream list, tried in order. YouTube serves Shorts and
+  /// some videos without the watch page the library normally reads first, so
+  /// later attempts skip it.
+  static const _manifestAttempts =
+      <({List<YoutubeApiClient>? clients, bool watchPage})>[
+        (clients: null, watchPage: true), // library default
+        (clients: [YoutubeApiClient.androidVr], watchPage: false),
+        (clients: [YoutubeApiClient.android], watchPage: false),
+        (clients: [YoutubeApiClient.androidSdkless], watchPage: false),
+      ];
 
   Future<VideoDetails> fetch(String videoId) async {
-    final Video video;
-    try {
-      video = await _yt.videos.get(videoId);
-    } catch (e) {
-      throw FetchException(_explain(e));
-    }
     Object? lastError;
-    for (final clients in _clientFallbacks) {
+    for (final attempt in _manifestAttempts) {
       try {
         final manifest = await _yt.videos.streams.getManifest(
           videoId,
-          ytClients: clients,
+          ytClients: attempt.clients,
+          requireWatchPage: attempt.watchPage,
         );
         final options = _buildOptions(manifest);
-        if (options.isNotEmpty) return VideoDetails(video, options);
+        if (options.isNotEmpty) {
+          return VideoDetails(await _meta(videoId), options);
+        }
         lastError = 'No downloadable streams.';
-      } on VideoUnavailableException catch (e) {
-        lastError = e;
-        // Unavailable is about the video itself; other clients won't help.
-        break;
       } catch (e) {
         lastError = e;
       }
@@ -102,15 +120,51 @@ class YoutubeService {
     throw FetchException(_explain(lastError));
   }
 
+  /// Title and channel: from the watch page when possible, else from
+  /// YouTube's oEmbed endpoint (works for Shorts too).
+  Future<VideoMeta> _meta(String videoId) async {
+    try {
+      final v = await _yt.videos.get(videoId);
+      return VideoMeta(
+        id: videoId,
+        title: v.title,
+        author: v.author,
+        duration: v.duration,
+      );
+    } catch (_) {}
+    try {
+      final res = await http.get(
+        Uri.https('www.youtube.com', '/oembed', {
+          'format': 'json',
+          'url': 'https://www.youtube.com/watch?v=$videoId',
+        }),
+      );
+      if (res.statusCode == 200) {
+        final json = jsonDecode(res.body) as Map<String, dynamic>;
+        return VideoMeta(
+          id: videoId,
+          title: json['title'] as String? ?? videoId,
+          author: json['author_name'] as String? ?? '',
+        );
+      }
+    } catch (_) {}
+    return VideoMeta(id: videoId, title: 'YouTube video $videoId', author: '');
+  }
+
   static String _explain(Object? e) {
-    final text = e.toString();
+    final raw = e.toString();
+    final detail = raw.length > 300 ? '${raw.substring(0, 300)}…' : raw;
+    return '${_reason(e, raw)}\n\nDetails: $detail';
+  }
+
+  static String _reason(Object? e, String text) {
     if (e is VideoUnavailableException) {
       return 'YouTube says this video is unavailable. It may be private, '
           'deleted, members-only, age-restricted or blocked in your country.';
     }
     if (e is VideoUnplayableException) {
       return 'YouTube will not play this video outside its app '
-          '(often age-restricted or members-only).\n$text';
+          '(often age-restricted or members-only).';
     }
     if (text.contains('403')) {
       return 'YouTube refused the request (HTTP 403). This can happen for '
@@ -120,7 +174,7 @@ class YoutubeService {
     if (e is SocketException) {
       return 'No internet connection.';
     }
-    return text;
+    return 'Something went wrong.';
   }
 
   List<DownloadOption> _buildOptions(StreamManifest manifest) {

@@ -140,11 +140,7 @@ class _DownloadScreenState extends State<DownloadScreen> {
                   color: Theme.of(context).colorScheme.errorContainer,
                   child: Padding(
                     padding: const EdgeInsets.all(16),
-                    child: Text(
-                      _error!,
-                      maxLines: 6,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                    child: SelectableText(_error!, maxLines: 14),
                   ),
                 ),
               ),
@@ -252,7 +248,7 @@ class _DownloadScreenState extends State<DownloadScreen> {
                 child: AspectRatio(
                   aspectRatio: 16 / 9,
                   child: Image.network(
-                    video.thumbnails.highResUrl,
+                    video.thumbnailUrl,
                     fit: BoxFit.cover,
                     errorBuilder: (_, _, _) =>
                         Container(color: theme.colorScheme.surfaceContainer),

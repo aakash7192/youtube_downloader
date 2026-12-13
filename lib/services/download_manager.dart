@@ -7,7 +7,6 @@ import 'package:ffmpeg_kit_flutter_new_min/return_code.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 import '../models/download_item.dart';
 import '../utils/format.dart';
@@ -77,7 +76,8 @@ class DownloadManager extends ChangeNotifier {
     );
   }
 
-  Future<void> start(Video video, DownloadOption option) => Platform.isAndroid
+  Future<void> start(VideoMeta video, DownloadOption option) =>
+      Platform.isAndroid
       ? _startSystem(video, option)
       : _startInApp(video, option);
 
@@ -85,15 +85,15 @@ class DownloadManager extends ChangeNotifier {
 
   /// Hands the download to Android's DownloadManager: it shows a system
   /// notification, keeps going in the background and saves to Download/.
-  Future<void> _startSystem(Video video, DownloadOption option) async {
-    final id = '${video.id.value}_${DateTime.now().microsecondsSinceEpoch}';
+  Future<void> _startSystem(VideoMeta video, DownloadOption option) async {
+    final id = '${video.id}_${DateTime.now().microsecondsSinceEpoch}';
     final baseName = sanitizeFileName(video.title);
     final job = _SystemJob(
       taskId: id,
-      videoId: video.id.value,
+      videoId: video.id,
       title: video.title,
       author: video.author,
-      thumbnailUrl: video.thumbnails.mediumResUrl,
+      thumbnailUrl: video.thumbnailSmallUrl,
       label: option.title,
       isAudio: option.isAudio,
       merged: option.kind == OptionKind.merged,
@@ -276,13 +276,13 @@ class DownloadManager extends ChangeNotifier {
 
   /// Downloads inside the app (used on iOS, where there is no system
   /// download manager).
-  Future<void> _startInApp(Video video, DownloadOption option) async {
-    final id = '${video.id.value}_${DateTime.now().microsecondsSinceEpoch}';
+  Future<void> _startInApp(VideoMeta video, DownloadOption option) async {
+    final id = '${video.id}_${DateTime.now().microsecondsSinceEpoch}';
     final task = DownloadTask(
       id: id,
       title: video.title,
       label: option.title,
-      thumbnailUrl: video.thumbnails.mediumResUrl,
+      thumbnailUrl: video.thumbnailSmallUrl,
     )..totalBytes = option.sizeBytes;
     tasks.insert(0, task);
     notifyListeners();
@@ -353,10 +353,10 @@ class DownloadManager extends ChangeNotifier {
         0,
         DownloadItem(
           id: id,
-          videoId: video.id.value,
+          videoId: video.id,
           title: video.title,
           author: video.author,
-          thumbnailUrl: video.thumbnails.mediumResUrl,
+          thumbnailUrl: video.thumbnailSmallUrl,
           filePath: outPath,
           isAudio: option.isAudio,
           label: option.title,

@@ -18,7 +18,9 @@ jobs:
       - run: flutter test
 
   # Diagnostic only: checks against real YouTube which clients and download
-  # methods work. Never blocks the APK build.
+  # methods still work (a canary for YouTube changes). GitHub's servers get
+  # YouTube's bot check on many videos (Shorts included), so failures here
+  # do not always mean the app fails on a phone. Never blocks the APK build.
   probe:
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -30,7 +32,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: dart run tool/probe.dart 2aB3UKrzcsg pFWvGjPg9Us UB_C4pfsoUw dQw4w9WgXcQ
+      - run: dart run tool/probe.dart dQw4w9WgXcQ
 
   android:
     needs: test
