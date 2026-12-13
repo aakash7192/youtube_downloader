@@ -108,16 +108,53 @@ class YoutubeService {
           ytClients: attempt.clients,
           requireWatchPage: attempt.watchPage,
         );
-        final options = _buildOptions(manifest);
+        final usable = await _usableStreams(manifest);
+        final options = _buildOptions(usable);
         if (options.isNotEmpty) {
           return VideoDetails(await _meta(videoId), options);
         }
-        lastError = 'No downloadable streams.';
+        lastError = manifest.streams.isEmpty
+            ? 'No downloadable streams.'
+            : 'YouTube refused all ${manifest.streams.length} streams (HTTP 403).';
       } catch (e) {
         lastError = e;
       }
     }
     throw FetchException(_explain(lastError));
+  }
+
+  /// YouTube sometimes refuses some streams of a video (HTTP 403) while
+  /// serving others. Requests the first KB of every stream in parallel and
+  /// keeps only the ones that answer.
+  Future<StreamManifest> _usableStreams(StreamManifest manifest) async {
+    final client = http.Client();
+    try {
+      final checks = await Future.wait(
+        manifest.streams.map((s) async {
+          try {
+            final res = await client
+                .get(
+                  s.url.replace(
+                    queryParameters: {
+                      ...s.url.queryParameters,
+                      'range': '0-1023',
+                    },
+                  ),
+                )
+                .timeout(const Duration(seconds: 10));
+            return res.statusCode == 200 || res.statusCode == 206;
+          } catch (_) {
+            return false;
+          }
+        }),
+      );
+      return StreamManifest([
+        for (var i = 0; i < checks.length; i++)
+          if (checks[i]) manifest.streams[i],
+      ]);
+    } finally {
+      client.close();
+    }
   }
 
   /// Title and channel: from the watch page when possible, else from
