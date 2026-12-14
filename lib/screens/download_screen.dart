@@ -140,7 +140,7 @@ class _DownloadScreenState extends State<DownloadScreen> {
                   color: Theme.of(context).colorScheme.errorContainer,
                   child: Padding(
                     padding: const EdgeInsets.all(16),
-                    child: SelectableText(_error!, maxLines: 14),
+                    child: SelectableText(_error!),
                   ),
                 ),
               ),

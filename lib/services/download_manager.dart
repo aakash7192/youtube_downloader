@@ -109,7 +109,7 @@ class DownloadManager extends ChangeNotifier {
     tasks.insert(0, task);
     notifyListeners();
     try {
-      final headers = youtube.downloadHeaders;
+      final headers = youtube.downloadHeaders(video.id);
       if (job.merged) {
         job.systemIds.add(
           await SystemDownloads.enqueue(

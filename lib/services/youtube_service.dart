@@ -88,81 +88,148 @@ class YoutubeService {
     return match?.group(1);
   }
 
-  /// Ways to get the stream list, tried in order. androidVr goes first: its
-  /// stream links don't need YouTube's "proof of origin" token, without which
-  /// other clients' links fail with 403 partway into a download. YouTube
-  /// serves Shorts without the watch page the library normally reads, so
-  /// most attempts skip it.
-  static const _manifestAttempts =
-      <({List<YoutubeApiClient>? clients, bool watchPage})>[
-        (clients: [YoutubeApiClient.androidVr], watchPage: false),
-        (clients: null, watchPage: true), // library default
-        (clients: [YoutubeApiClient.android], watchPage: false),
-        (clients: [YoutubeApiClient.androidSdkless], watchPage: false),
+  static const _chromeUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/96.0.4664.18 Safari/537.36';
+  static const _vrUa =
+      'com.google.android.apps.youtube.vr.oculus/1.56.21 (Linux; U; '
+      'Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; '
+      'Cronet/132.0.6808.3)';
+
+  /// Ways to get the stream list, tried in order until one gives streams
+  /// that YouTube actually serves. androidVr goes first: its links don't
+  /// need YouTube's "proof of origin" token, without which other clients'
+  /// links fail with 403. YouTube serves Shorts without the watch page the
+  /// library normally reads, so most attempts skip it. Each attempt uses its
+  /// client's own User-Agent to check and download streams.
+  static final _attempts =
+      <({String name, List<YoutubeApiClient>? clients, bool watchPage})>[
+        (
+          name: 'androidVr',
+          clients: [YoutubeApiClient.androidVr],
+          watchPage: false,
+        ),
+        (name: 'default', clients: null, watchPage: true),
+        (name: 'ios', clients: [YoutubeApiClient.ios], watchPage: false),
+        (
+          name: 'android',
+          clients: [YoutubeApiClient.android],
+          watchPage: false,
+        ),
+        (name: 'tv', clients: [YoutubeApiClient.tv], watchPage: true),
+        (
+          name: 'androidSdkless',
+          clients: [YoutubeApiClient.androidSdkless],
+          watchPage: false,
+        ),
       ];
 
+  static String _userAgentFor(List<YoutubeApiClient>? clients) {
+    if (clients == null) return _chromeUa;
+    final client = clients.first;
+    if (identical(client, YoutubeApiClient.androidVr)) return _vrUa;
+    final ua = (client.payload['context'] as Map?)?['client']?['userAgent'];
+    return ua is String ? ua : _chromeUa;
+  }
+
+  /// User-Agent to send with each video's stream downloads (set by fetch).
+  final Map<String, String> _userAgents = {};
+
   Future<VideoDetails> fetch(String videoId) async {
-    Object? lastError;
-    for (final attempt in _manifestAttempts) {
+    final report = <String>[];
+    Object? firstError;
+    for (final attempt in _attempts) {
+      final ua = _userAgentFor(attempt.clients);
       try {
         final manifest = await _yt.videos.streams.getManifest(
           videoId,
           ytClients: attempt.clients,
           requireWatchPage: attempt.watchPage,
         );
-        final usable = await _usableStreams(manifest);
-        final options = _buildOptions(usable);
+        final check = await _usableStreams(manifest, ua);
+        final options = _buildOptions(check.usable);
         if (options.isNotEmpty) {
+          _userAgents[videoId] = ua;
           return VideoDetails(await _meta(videoId), options);
         }
-        lastError = manifest.streams.isEmpty
-            ? 'No downloadable streams.'
-            : 'YouTube refused all ${manifest.streams.length} streams (HTTP 403).';
+        report.add('${attempt.name}: ${check.summary}');
+        firstError ??= 'YouTube refused the streams (HTTP 403).';
       } catch (e) {
-        lastError = e;
+        firstError ??= e;
+        var msg = e.toString().split('\n').first;
+        if (msg.length > 90) msg = '${msg.substring(0, 90)}…';
+        report.add('${attempt.name}: $msg');
       }
     }
-    throw FetchException(_explain(lastError));
+    throw FetchException(
+      '${_reason(firstError, firstError.toString())}\n\n'
+      'Details (per YouTube client):\n${report.join('\n')}',
+    );
   }
 
   /// YouTube sometimes refuses some streams of a video (HTTP 403) while
-  /// serving others, and some links serve the first bytes but refuse the rest.
-  /// Requests 1 KB at the start and 1 KB a few MB in for every stream, in
-  /// parallel, and keeps only the streams that answer both.
-  Future<StreamManifest> _usableStreams(StreamManifest manifest) async {
+  /// serving others, and some links serve the first bytes but refuse the
+  /// rest. Requests 1 KB at the start and 1 KB a few MB in for every stream,
+  /// in parallel, and keeps only the streams that answer both.
+  Future<({StreamManifest usable, String summary})> _usableStreams(
+    StreamManifest manifest,
+    String userAgent,
+  ) async {
     final client = http.Client();
-    Future<bool> ok(StreamInfo s, int from) async {
+    Future<int> status(StreamInfo s, int from) async {
       try {
         final res = await _rangeGet(
           client,
           s,
           from,
           from + 1023,
+          userAgent,
         ).timeout(const Duration(seconds: 10));
-        return res.statusCode == 200 || res.statusCode == 206;
+        return res.statusCode;
       } catch (_) {
-        return false;
+        return -1; // network error / timeout
       }
     }
 
+    bool ok(int code) => code == 200 || code == 206;
     try {
-      final checks = await Future.wait(
+      final results = await Future.wait(
         manifest.streams.map((s) async {
           final size = s.size.totalBytes;
           final deep = size > 64 * 1024
               ? (size - 1024 < 4 * 1024 * 1024 ? size - 1024 : 4 * 1024 * 1024)
               : 0;
-          final results = await Future.wait([
-            ok(s, 0),
-            if (deep > 0) ok(s, deep),
-          ]);
-          return results.every((r) => r);
+          final start = await status(s, 0);
+          final deepCode = ok(start) && deep > 0 ? await status(s, deep) : null;
+          return (start: start, deep: deepCode);
         }),
       );
-      return StreamManifest([
-        for (var i = 0; i < checks.length; i++)
-          if (checks[i]) manifest.streams[i],
-      ]);
+      String codes(Iterable<int> list) {
+        final counts = <int, int>{};
+        for (final c in list) {
+          counts[c] = (counts[c] ?? 0) + 1;
+        }
+        return counts.entries
+            .map((e) => '${e.key == -1 ? 'err' : e.key}×${e.value}')
+            .join(' ');
+      }
+
+      final n = results.length;
+      final startOk = results.where((r) => ok(r.start)).length;
+      final deepChecked = results.where((r) => r.deep != null);
+      final summary =
+          '$n streams; start ok $startOk/$n'
+          '${startOk < n ? ' (${codes(results.map((r) => r.start).where((c) => !ok(c)))})' : ''}'
+          '${deepChecked.isEmpty ? '' : '; deep ok ${deepChecked.where((r) => ok(r.deep!)).length}/${deepChecked.length} (${codes(deepChecked.map((r) => r.deep!))})'}';
+      return (
+        usable: StreamManifest([
+          for (var i = 0; i < n; i++)
+            if (ok(results[i].start) &&
+                (results[i].deep == null || ok(results[i].deep!)))
+              manifest.streams[i],
+        ]),
+        summary: summary,
+      );
     } finally {
       client.close();
     }
@@ -178,14 +245,20 @@ class YoutubeService {
     StreamInfo s,
     int from,
     int to,
+    String userAgent,
   ) {
+    final headers = {'User-Agent': userAgent};
     if (_usesRangeHeader(s)) {
-      return client.get(s.url, headers: {'Range': 'bytes=$from-$to'});
+      return client.get(
+        s.url,
+        headers: {...headers, 'Range': 'bytes=$from-$to'},
+      );
     }
     return client.get(
       s.url.replace(
         queryParameters: {...s.url.queryParameters, 'range': '$from-$to'},
       ),
+      headers: headers,
     );
   }
 
@@ -218,12 +291,6 @@ class YoutubeService {
       }
     } catch (_) {}
     return VideoMeta(id: videoId, title: 'YouTube video $videoId', author: '');
-  }
-
-  static String _explain(Object? e) {
-    final raw = e.toString();
-    final detail = raw.length > 300 ? '${raw.substring(0, 300)}…' : raw;
-    return '${_reason(e, raw)}\n\nDetails: $detail';
   }
 
   static String _reason(Object? e, String text) {
@@ -398,8 +465,11 @@ class YoutubeService {
     );
   }
 
-  /// Extra request headers for Android's system DownloadManager.
-  Map<String, String> get downloadHeaders => const {};
+  /// Request headers for Android's system DownloadManager: the User-Agent
+  /// of the YouTube client whose links were chosen for this video.
+  Map<String, String> downloadHeaders(String videoId) => {
+    'User-Agent': _userAgents[videoId] ?? _chromeUa,
+  };
 
   void dispose() => _yt.close();
 }

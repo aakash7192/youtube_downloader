@@ -32,6 +32,7 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
+      - run: dart run tool/fetch_check.dart dQw4w9WgXcQ h4A75mcfiic
       - run: dart run tool/probe.dart dQw4w9WgXcQ
 
   android:
