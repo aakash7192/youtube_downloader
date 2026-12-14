@@ -204,6 +204,11 @@ class DownloadManager extends ChangeNotifier {
           final f = failed.first!;
           if (f.status == 'missing' || task.cancelRequested) {
             task.status = TaskStatus.cancelled;
+          } else if (f.reason >= 400 && f.reason < 600) {
+            // YouTube refused the system download (usually HTTP 403).
+            // Retry with the in-app downloader, which fetches in chunks the
+            // way YouTube expects and gets fresh links if one expires.
+            unawaited(_retryInApp(job, task, f.reason));
           } else {
             task
               ..status = TaskStatus.failed
@@ -272,10 +277,37 @@ class DownloadManager extends ChangeNotifier {
     }
   }
 
-  // -------------------------------------------------------------------- iOS
+  Future<void> _retryInApp(
+    _SystemJob job,
+    DownloadTask failedTask,
+    int httpCode,
+  ) async {
+    failedTask.error = 'HTTP $httpCode, retrying in the app…';
+    notifyListeners();
+    try {
+      final details = await youtube.fetch(job.videoId);
+      final kind = job.merged
+          ? OptionKind.merged
+          : (job.isAudio ? OptionKind.audio : OptionKind.muxed);
+      final sameKind = details.options.where((o) => o.kind == kind);
+      final option =
+          sameKind.where((o) => o.title == job.label).firstOrNull ??
+          sameKind.firstOrNull ??
+          details.options.first;
+      tasks.remove(failedTask);
+      await _startInApp(details.video, option);
+    } catch (e) {
+      failedTask
+        ..status = TaskStatus.failed
+        ..error = 'Download failed (HTTP $httpCode); retry failed: $e';
+      notifyListeners();
+    }
+  }
 
-  /// Downloads inside the app (used on iOS, where there is no system
-  /// download manager).
+  // ------------------------------------------------------- in-app (and iOS)
+
+  /// Downloads inside the app: used on iOS (no system download manager) and
+  /// on Android when YouTube refuses a system download.
   Future<void> _startInApp(VideoMeta video, DownloadOption option) async {
     final id = '${video.id}_${DateTime.now().microsecondsSinceEpoch}';
     final task = DownloadTask(
@@ -364,6 +396,7 @@ class DownloadManager extends ChangeNotifier {
           createdAt: DateTime.now(),
         ),
       );
+      if (Platform.isAndroid) await SystemDownloads.scanFile(outPath);
       await _save();
       task
         ..status = TaskStatus.done

@@ -88,13 +88,15 @@ class YoutubeService {
     return match?.group(1);
   }
 
-  /// Ways to get the stream list, tried in order. YouTube serves Shorts and
-  /// some videos without the watch page the library normally reads first, so
-  /// later attempts skip it.
+  /// Ways to get the stream list, tried in order. androidVr goes first: its
+  /// stream links don't need YouTube's "proof of origin" token, without which
+  /// other clients' links fail with 403 partway into a download. YouTube
+  /// serves Shorts without the watch page the library normally reads, so
+  /// most attempts skip it.
   static const _manifestAttempts =
       <({List<YoutubeApiClient>? clients, bool watchPage})>[
-        (clients: null, watchPage: true), // library default
         (clients: [YoutubeApiClient.androidVr], watchPage: false),
+        (clients: null, watchPage: true), // library default
         (clients: [YoutubeApiClient.android], watchPage: false),
         (clients: [YoutubeApiClient.androidSdkless], watchPage: false),
       ];
@@ -124,28 +126,37 @@ class YoutubeService {
   }
 
   /// YouTube sometimes refuses some streams of a video (HTTP 403) while
-  /// serving others. Requests the first KB of every stream in parallel and
-  /// keeps only the ones that answer.
+  /// serving others, and some links serve the first bytes but refuse the rest.
+  /// Requests 1 KB at the start and 1 KB a few MB in for every stream, in
+  /// parallel, and keeps only the streams that answer both.
   Future<StreamManifest> _usableStreams(StreamManifest manifest) async {
     final client = http.Client();
+    Future<bool> ok(StreamInfo s, int from) async {
+      try {
+        final res = await _rangeGet(
+          client,
+          s,
+          from,
+          from + 1023,
+        ).timeout(const Duration(seconds: 10));
+        return res.statusCode == 200 || res.statusCode == 206;
+      } catch (_) {
+        return false;
+      }
+    }
+
     try {
       final checks = await Future.wait(
         manifest.streams.map((s) async {
-          try {
-            final res = await client
-                .get(
-                  s.url.replace(
-                    queryParameters: {
-                      ...s.url.queryParameters,
-                      'range': '0-1023',
-                    },
-                  ),
-                )
-                .timeout(const Duration(seconds: 10));
-            return res.statusCode == 200 || res.statusCode == 206;
-          } catch (_) {
-            return false;
-          }
+          final size = s.size.totalBytes;
+          final deep = size > 64 * 1024
+              ? (size - 1024 < 4 * 1024 * 1024 ? size - 1024 : 4 * 1024 * 1024)
+              : 0;
+          final results = await Future.wait([
+            ok(s, 0),
+            if (deep > 0) ok(s, deep),
+          ]);
+          return results.every((r) => r);
         }),
       );
       return StreamManifest([
@@ -155,6 +166,27 @@ class YoutubeService {
     } finally {
       client.close();
     }
+  }
+
+  /// Links from YouTube's ANDROID client take a Range header; the others take
+  /// a `range` query parameter (same rule the download library uses).
+  static bool _usesRangeHeader(StreamInfo s) =>
+      s.url.queryParameters['c'] == 'ANDROID';
+
+  static Future<http.Response> _rangeGet(
+    http.Client client,
+    StreamInfo s,
+    int from,
+    int to,
+  ) {
+    if (_usesRangeHeader(s)) {
+      return client.get(s.url, headers: {'Range': 'bytes=$from-$to'});
+    }
+    return client.get(
+      s.url.replace(
+        queryParameters: {...s.url.queryParameters, 'range': '$from-$to'},
+      ),
+    );
   }
 
   /// Title and channel: from the watch page when possible, else from
@@ -360,7 +392,7 @@ class YoutubeService {
   /// the full byte range in the URL gets full speed.
   static Uri systemDownloadUrl(StreamInfo s) {
     final size = s.size.totalBytes;
-    if (size <= 0) return s.url;
+    if (size <= 0 || _usesRangeHeader(s)) return s.url;
     return s.url.replace(
       queryParameters: {...s.url.queryParameters, 'range': '0-${size - 1}'},
     );
